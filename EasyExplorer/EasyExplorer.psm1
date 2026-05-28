@@ -432,6 +432,22 @@ function Get-EasyExplorerPreviewLine {
     return "$prefix$insert"
 }
 
+function Add-EasyExplorerPathSeparator {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Line,
+
+        [Parameter(Mandatory)]
+        [char] $Separator
+    )
+
+    if ($Line.EndsWith('/') -or $Line.EndsWith('\')) {
+        return $Line
+    }
+
+    return "$Line$Separator"
+}
+
 function Get-EasyExplorerBufferState {
     $line = ''
     $cursor = 0
@@ -759,6 +775,12 @@ function Start-EasyExplorerMenu {
                         $filterCursor = $start
                         $lineChanged = $true
                     }
+                }
+                elseif (($key.KeyChar -eq '/' -or $key.KeyChar -eq '\') -and $selected -ge 0 -and $selected -lt $candidate.Count -and $filterCursor -eq $filterLine.Length) {
+                    $acceptedLine = Get-EasyExplorerPreviewLine -FilterLine $filterLine -ArgumentStart $argumentStart -Request $request -Candidate $candidate[$selected]
+                    $filterLine = Add-EasyExplorerPathSeparator -Line $acceptedLine -Separator $key.KeyChar
+                    $filterCursor = $filterLine.Length
+                    $lineChanged = $true
                 }
                 elseif (-not [char]::IsControl($key.KeyChar)) {
                     $filterLine = $filterLine.Insert($filterCursor, [string] $key.KeyChar)
