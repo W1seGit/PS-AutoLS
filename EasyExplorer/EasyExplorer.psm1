@@ -4,6 +4,7 @@ $script:EasyExplorerState = @{
     Key                 = 'Ctrl+g'
     CompletionRegistered = $false
     Enabled             = $false
+    MenuHeight          = 10
 }
 
 function ConvertTo-EasyExplorerLiteral {
@@ -229,7 +230,7 @@ function Get-EasyExplorerCandidate {
         if ($null -ne $localBase) {
             $localCandidate = @(Get-EasyExplorerChildDirectory -BasePath $localBase -Query $split.Query)
 
-            if ($localCandidate.Count -gt 0 -or $request.Command -ne 'z' -or -not [string]::IsNullOrWhiteSpace($split.Base)) {
+            if ($localCandidate.Count -gt 0 -or $request.Command -ne 'z' -or [string]::IsNullOrWhiteSpace($split.Base) -or $request.Partial -match '[/\\]') {
                 $localCandidate
                 return
             }
@@ -239,7 +240,11 @@ function Get-EasyExplorerCandidate {
             $zoxideBase = Resolve-EasyExplorerZoxidePath -Query $split.Base
 
             if ($null -ne $zoxideBase) {
-                Get-EasyExplorerChildDirectory -BasePath $zoxideBase -Query $split.Query
+                Get-EasyExplorerChildDirectory -BasePath $zoxideBase -Query $split.Query |
+                    ForEach-Object {
+                        $_.Source = 'zoxide-child'
+                        $_
+                    }
                 return
             }
 
@@ -286,6 +291,531 @@ function ConvertTo-EasyExplorerCompletionResult {
     )
 }
 
+function Join-EasyExplorerPartialPath {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Base,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $OriginalPartial
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Base)) {
+        return $Name
+    }
+
+    $separator = if ($OriginalPartial.Contains('/')) { '/' } else { '\' }
+
+    if ($Base.EndsWith('/') -or $Base.EndsWith('\')) {
+        return "$Base$Name"
+    }
+
+    return "$Base$separator$Name"
+}
+
+function Get-EasyExplorerInsertionText {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Request,
+
+        [Parameter(Mandatory)]
+        [object] $Candidate
+    )
+
+    $split = Split-EasyExplorerPartialPath -PartialPath $Request.Partial
+
+    if ($Candidate.Source -eq 'zoxide' -or $Candidate.Source -eq 'zoxide-child') {
+        return ConvertTo-EasyExplorerCompletionText -Path $Candidate.FullName
+    }
+
+    return ConvertTo-EasyExplorerCompletionText -Path (Join-EasyExplorerPartialPath -Base $split.Base -Name $Candidate.Name -OriginalPartial $Request.Partial)
+}
+
+function Set-EasyExplorerBufferLine {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Line,
+
+        [Parameter(Mandatory)]
+        [ref] $RenderedLineLength,
+
+        [int] $Cursor = $Line.Length
+    )
+
+    $safeCursor = [Math]::Min([Math]::Max(0, $Cursor), $Line.Length)
+
+    [Microsoft.PowerShell.PSConsoleReadLine]::Replace(0, $RenderedLineLength.Value, $Line)
+    $RenderedLineLength.Value = $Line.Length
+    [Microsoft.PowerShell.PSConsoleReadLine]::SetCursorPosition($safeCursor)
+}
+
+function Get-EasyExplorerPreviousWordStart {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Line,
+
+        [Parameter(Mandatory)]
+        [int] $Cursor
+    )
+
+    $index = [Math]::Min([Math]::Max(0, $Cursor), $Line.Length)
+
+    while ($index -gt 0 -and ([char]::IsWhiteSpace($Line[$index - 1]) -or $Line[$index - 1] -in @('/', '\'))) {
+        $index--
+    }
+
+    while ($index -gt 0 -and -not [char]::IsWhiteSpace($Line[$index - 1]) -and $Line[$index - 1] -notin @('/', '\')) {
+        $index--
+    }
+
+    return $index
+}
+
+function Get-EasyExplorerNextWordEnd {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Line,
+
+        [Parameter(Mandatory)]
+        [int] $Cursor
+    )
+
+    $index = [Math]::Min([Math]::Max(0, $Cursor), $Line.Length)
+
+    while ($index -lt $Line.Length -and ([char]::IsWhiteSpace($Line[$index]) -or $Line[$index] -in @('/', '\'))) {
+        $index++
+    }
+
+    while ($index -lt $Line.Length -and -not [char]::IsWhiteSpace($Line[$index]) -and $Line[$index] -notin @('/', '\')) {
+        $index++
+    }
+
+    return $index
+}
+
+function Get-EasyExplorerPreviewLine {
+    param(
+        [Parameter(Mandatory)]
+        [string] $FilterLine,
+
+        [Parameter(Mandatory)]
+        [int] $ArgumentStart,
+
+        [Parameter(Mandatory)]
+        [object] $Request,
+
+        [Parameter(Mandatory)]
+        [object] $Candidate
+    )
+
+    $prefix = if ($ArgumentStart -le $FilterLine.Length) {
+        $FilterLine.Substring(0, $ArgumentStart)
+    }
+    else {
+        $FilterLine
+    }
+
+    if ($prefix.Length -gt 0 -and -not [char]::IsWhiteSpace($prefix[$prefix.Length - 1])) {
+        $prefix = "$prefix "
+    }
+
+    $insert = Get-EasyExplorerInsertionText -Request $Request -Candidate $Candidate
+
+    return "$prefix$insert"
+}
+
+function Get-EasyExplorerBufferState {
+    $line = ''
+    $cursor = 0
+
+    [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref] $line, [ref] $cursor)
+
+    [pscustomobject]@{
+        Line = $line
+        Cursor = $cursor
+    }
+}
+
+function Get-EasyExplorerArgumentStart {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Line
+    )
+
+    $errors = $null
+    $tokens = @([System.Management.Automation.PSParser]::Tokenize($Line, [ref] $errors) |
+        Where-Object { $_.Type -ne 'NewLine' -and $_.Type -ne 'LineContinuation' }
+    )
+
+    if ($tokens.Count -lt 2) {
+        return $Line.Length
+    }
+
+    return $tokens[1].Start
+}
+
+function Test-EasyExplorerMenuLine {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Line
+    )
+
+    $request = Get-EasyExplorerCommandRequest -Line $Line
+
+    if (-not $request.IsNavigation) {
+        return $false
+    }
+
+    if ([string]::IsNullOrWhiteSpace($request.Command) -and [string]::IsNullOrWhiteSpace($request.Partial)) {
+        return $false
+    }
+
+    return $true
+}
+
+function Get-EasyExplorerMenuSnapshot {
+    $buffer = Get-EasyExplorerBufferState
+    $request = Get-EasyExplorerCommandRequest -Line $buffer.Line
+
+    if (-not $request.IsNavigation -or [string]::IsNullOrWhiteSpace($request.Partial)) {
+        return $null
+    }
+
+    $candidate = @(Get-EasyExplorerCandidate -Line $buffer.Line)
+
+    if ($candidate.Count -eq 0) {
+        return $null
+    }
+
+    [pscustomobject]@{
+        Line = $buffer.Line
+        Cursor = $buffer.Cursor
+        Request = $request
+        ArgumentStart = Get-EasyExplorerArgumentStart -Line $buffer.Line
+        Candidate = $candidate
+    }
+}
+
+function Clear-EasyExplorerMenu {
+    param(
+        [Parameter(Mandatory)]
+        [int] $Left,
+
+        [Parameter(Mandatory)]
+        [int] $Top,
+
+        [Parameter(Mandatory)]
+        [int] $Height
+    )
+
+    $width = [Math]::Max(1, [Console]::BufferWidth - 1)
+
+    for ($index = 0; $index -lt $Height; $index++) {
+        $lineTop = $Top + $index
+
+        if ($lineTop -ge [Console]::BufferHeight) {
+            break
+        }
+
+        [Console]::SetCursorPosition(0, $lineTop)
+        [Console]::Write((' ' * $width))
+    }
+
+    [Console]::SetCursorPosition($Left, $Top - 1)
+}
+
+function Show-EasyExplorerMenu {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Candidate,
+
+        [Parameter(Mandatory)]
+        [int] $SelectedIndex,
+
+        [Parameter(Mandatory)]
+        [int] $AnchorLeft,
+
+        [Parameter(Mandatory)]
+        [int] $AnchorTop,
+
+        [Parameter(Mandatory)]
+        [int] $Height
+    )
+
+    $width = [Math]::Max(20, [Console]::BufferWidth - 1)
+    $visible = @($Candidate | Select-Object -First $Height)
+
+    for ($index = 0; $index -lt $Height; $index++) {
+        $lineTop = $AnchorTop + 1 + $index
+
+        if ($lineTop -ge [Console]::BufferHeight) {
+            break
+        }
+
+        [Console]::SetCursorPosition(0, $lineTop)
+
+        if ($Candidate.Count -eq 0 -and $index -eq 0) {
+            $text = '  no matches'
+            [Console]::Write($text.PadRight($width))
+        }
+        elseif ($index -lt $visible.Count) {
+            $prefix = if ($index -eq $SelectedIndex) { '> ' } else { '  ' }
+            $item = $visible[$index]
+            $text = "$prefix$($item.Name)  $($item.FullName)"
+
+            if ($text.Length -gt $width) {
+                $text = $text.Substring(0, $width - 1)
+            }
+
+            [Console]::Write($text.PadRight($width))
+        }
+        else {
+            [Console]::Write((' ' * $width))
+        }
+    }
+
+    [Console]::SetCursorPosition($AnchorLeft, $AnchorTop)
+}
+
+function Start-EasyExplorerMenu {
+    $anchorLeft = 0
+    $anchorTop = 0
+    $height = 0
+
+    try {
+        $buffer = Get-EasyExplorerBufferState
+
+        $filterLine = $buffer.Line
+        $filterCursor = $buffer.Cursor
+        $renderedLineLength = $filterLine.Length
+
+        if (-not (Test-EasyExplorerMenuLine -Line $filterLine)) {
+            [console]::Beep(800, 80)
+            return
+        }
+
+        $request = Get-EasyExplorerCommandRequest -Line $filterLine
+        $argumentStart = Get-EasyExplorerArgumentStart -Line $filterLine
+        $candidate = @(Get-EasyExplorerCandidate -Line $filterLine)
+        $anchorLeft = [Console]::CursorLeft
+        $anchorTop = [Console]::CursorTop
+        $height = [Math]::Min($script:EasyExplorerState.MenuHeight, [Math]::Max(1, [Console]::BufferHeight - $anchorTop - 2))
+        $selected = if ($candidate.Count -gt 0) { 0 } else { -1 }
+        $previewActive = $false
+
+        Show-EasyExplorerMenu -Candidate $candidate -SelectedIndex $selected -AnchorLeft $anchorLeft -AnchorTop $anchorTop -Height $height
+
+        while ($true) {
+            $key = [Console]::ReadKey($true)
+            $handled = $true
+            $lineChanged = $false
+            $selectionChanged = $false
+
+            Clear-EasyExplorerMenu -Left $anchorLeft -Top ($anchorTop + 1) -Height $height
+
+            if ($key.Key -eq 'G' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                return
+            }
+
+            if ($key.Key -eq 'C' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                return
+            }
+
+            switch ($key.Key) {
+                'Escape' {
+                    return
+                }
+                'Enter' {
+                    Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+
+                    [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine($null, $null)
+                    return
+                }
+                'Tab' {
+                    if ($selected -ge 0 -and $selected -lt $candidate.Count) {
+                        $filterLine = Get-EasyExplorerPreviewLine -FilterLine $filterLine -ArgumentStart $argumentStart -Request $request -Candidate $candidate[$selected]
+                        $filterCursor = $filterLine.Length
+                        $lineChanged = $true
+                    }
+                    else {
+                        [Microsoft.PowerShell.PSConsoleReadLine]::Ding()
+                    }
+                }
+                'UpArrow' {
+                    if ($candidate.Count -gt 0 -and $selected -gt 0) {
+                        $selected--
+                        $selectionChanged = $true
+                    }
+                }
+                'DownArrow' {
+                    if ($candidate.Count -gt 0 -and $selected -lt ([Math]::Min($candidate.Count, $height) - 1)) {
+                        $selected++
+                        $selectionChanged = $true
+                    }
+                }
+                'Backspace' {
+                    if ($key.Modifiers -band [ConsoleModifiers]::Control) {
+                        $start = Get-EasyExplorerPreviousWordStart -Line $filterLine -Cursor $filterCursor
+
+                        if ($start -lt $filterCursor) {
+                            $filterLine = $filterLine.Remove($start, $filterCursor - $start)
+                            $filterCursor = $start
+                            $lineChanged = $true
+                        }
+                    }
+                    elseif ($filterCursor -gt 0) {
+                        $filterLine = $filterLine.Remove($filterCursor - 1, 1)
+                        $filterCursor--
+                        $lineChanged = $true
+                    }
+                }
+                'Delete' {
+                    if ($key.Modifiers -band [ConsoleModifiers]::Control) {
+                        $end = Get-EasyExplorerNextWordEnd -Line $filterLine -Cursor $filterCursor
+
+                        if ($end -gt $filterCursor) {
+                            $filterLine = $filterLine.Remove($filterCursor, $end - $filterCursor)
+                            $lineChanged = $true
+                        }
+                    }
+                    elseif ($filterCursor -lt $filterLine.Length) {
+                        $filterLine = $filterLine.Remove($filterCursor, 1)
+                        $lineChanged = $true
+                    }
+                }
+                'LeftArrow' {
+                    if ($key.Modifiers -band [ConsoleModifiers]::Control) {
+                        $filterCursor = Get-EasyExplorerPreviousWordStart -Line $filterLine -Cursor $filterCursor
+                        Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                    }
+                    elseif ($filterCursor -gt 0) {
+                        $filterCursor--
+                        Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                    }
+                }
+                'RightArrow' {
+                    if ($key.Modifiers -band [ConsoleModifiers]::Control) {
+                        $filterCursor = Get-EasyExplorerNextWordEnd -Line $filterLine -Cursor $filterCursor
+                        Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                    }
+                    elseif ($filterCursor -lt $filterLine.Length) {
+                        $filterCursor++
+                        Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                    }
+                }
+                'Home' {
+                    $filterCursor = 0
+                    Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                }
+                'End' {
+                    $filterCursor = $filterLine.Length
+                    Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                }
+                default {
+                    $handled = $false
+                }
+            }
+
+            if (-not $handled) {
+                if ($key.Key -eq 'A' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                    $filterCursor = 0
+                    Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                }
+                elseif ($key.Key -eq 'E' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                    $filterCursor = $filterLine.Length
+                    Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                }
+                elseif ($key.Key -eq 'U' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                    if ($filterCursor -gt 0) {
+                        $filterLine = $filterLine.Remove(0, $filterCursor)
+                        $filterCursor = 0
+                        $lineChanged = $true
+                    }
+                }
+                elseif ($key.Key -eq 'K' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                    if ($filterCursor -lt $filterLine.Length) {
+                        $filterLine = $filterLine.Remove($filterCursor)
+                        $lineChanged = $true
+                    }
+                }
+                elseif ($key.Key -eq 'W' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                    $start = Get-EasyExplorerPreviousWordStart -Line $filterLine -Cursor $filterCursor
+
+                    if ($start -lt $filterCursor) {
+                        $filterLine = $filterLine.Remove($start, $filterCursor - $start)
+                        $filterCursor = $start
+                        $lineChanged = $true
+                    }
+                }
+                elseif (-not [char]::IsControl($key.KeyChar)) {
+                    $filterLine = $filterLine.Insert($filterCursor, [string] $key.KeyChar)
+                    $filterCursor++
+                    $lineChanged = $true
+                }
+                else {
+                    [Microsoft.PowerShell.PSConsoleReadLine]::Ding()
+                }
+            }
+
+            if ($lineChanged -and -not (Test-EasyExplorerMenuLine -Line $filterLine)) {
+                Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+                return
+            }
+
+            if ($lineChanged) {
+                $request = Get-EasyExplorerCommandRequest -Line $filterLine
+                $argumentStart = Get-EasyExplorerArgumentStart -Line $filterLine
+                $candidate = @(Get-EasyExplorerCandidate -Line $filterLine)
+                $selected = if ($candidate.Count -gt 0) { 0 } else { -1 }
+                $previewActive = $false
+            }
+
+            if ($selected -ge 0 -and ($selectionChanged -or $previewActive)) {
+                $previewLine = Get-EasyExplorerPreviewLine -FilterLine $filterLine -ArgumentStart $argumentStart -Request $request -Candidate $candidate[$selected]
+                Set-EasyExplorerBufferLine -Line $previewLine -RenderedLineLength ([ref] $renderedLineLength)
+                $filterLine = $previewLine
+                $filterCursor = $filterLine.Length
+                $request = Get-EasyExplorerCommandRequest -Line $filterLine
+                $argumentStart = Get-EasyExplorerArgumentStart -Line $filterLine
+                $previewActive = $false
+            }
+            elseif ($lineChanged) {
+                Set-EasyExplorerBufferLine -Line $filterLine -RenderedLineLength ([ref] $renderedLineLength) -Cursor $filterCursor
+            }
+
+            $anchorLeft = [Console]::CursorLeft
+            $anchorTop = [Console]::CursorTop
+            $height = [Math]::Min($script:EasyExplorerState.MenuHeight, [Math]::Max(1, [Console]::BufferHeight - $anchorTop - 2))
+
+            Show-EasyExplorerMenu -Candidate $candidate -SelectedIndex $selected -AnchorLeft $anchorLeft -AnchorTop $anchorTop -Height $height
+        }
+    }
+    catch {
+        try {
+            if ($height -gt 0) {
+                Clear-EasyExplorerMenu -Left $anchorLeft -Top ($anchorTop + 1) -Height $height
+            }
+        }
+        catch {
+        }
+
+        throw
+    }
+}
+
 function Invoke-EasyExplorerCompletion {
     param(
         [AllowEmptyString()]
@@ -311,25 +841,7 @@ function Invoke-EasyExplorerCompletion {
 }
 
 function Invoke-EasyExplorer {
-    $line = ''
-    $cursor = 0
-
-    try {
-        [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref] $line, [ref] $cursor)
-    }
-    catch {
-        [console]::Beep(800, 80)
-        return
-    }
-
-    $request = Get-EasyExplorerCommandRequest -Line $line
-
-    if (-not $request.IsNavigation -or [string]::IsNullOrWhiteSpace($request.Partial)) {
-        [console]::Beep(800, 80)
-        return
-    }
-
-    [Microsoft.PowerShell.PSConsoleReadLine]::MenuComplete()
+    Start-EasyExplorerMenu
 }
 
 function Enable-EasyExplorer {
@@ -376,7 +888,7 @@ function Enable-EasyExplorer {
         $script:EasyExplorerState.CompletionRegistered = $true
     }
 
-    Set-PSReadLineKeyHandler -Chord $Chord -BriefDescription 'EasyExplorer' -LongDescription 'Open native EasyExplorer completion menu' -ScriptBlock {
+    Set-PSReadLineKeyHandler -Chord $Chord -BriefDescription 'EasyExplorer' -LongDescription 'Open live EasyExplorer directory menu' -ScriptBlock {
         Invoke-EasyExplorer
     }
 }
