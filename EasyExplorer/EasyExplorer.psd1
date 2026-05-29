@@ -11,7 +11,8 @@
         'Enable-EasyExplorer',
         'Disable-EasyExplorer',
         'Invoke-EasyExplorer',
-        'Get-EasyExplorerCandidate'
+        'Get-EasyExplorerCandidate',
+        'Get-EasyExplorerLastError'
     )
     CmdletsToExport   = @()
     VariablesToExport = @()

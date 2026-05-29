@@ -5,6 +5,10 @@ $script:EasyExplorerState = @{
     CompletionRegistered = $false
     Enabled             = $false
     MenuHeight          = 10
+    MaxCandidate        = 200
+    DirectoryCache      = @{}
+    DirectoryCacheTtl   = [TimeSpan]::FromSeconds(5)
+    LastError           = $null
 }
 
 function ConvertTo-EasyExplorerLiteral {
@@ -160,24 +164,73 @@ function Get-EasyExplorerChildDirectory {
         [string] $Query = ''
     )
 
-    $items = Get-ChildItem -LiteralPath $BasePath -Directory -Force -ErrorAction SilentlyContinue
+    $now = [DateTime]::UtcNow
+    $cache = $script:EasyExplorerState.DirectoryCache
+    $cacheEntry = $cache[$BasePath]
 
-    if (-not [string]::IsNullOrWhiteSpace($Query)) {
-        $escaped = [WildcardPattern]::Escape($Query)
-        $items = $items | Where-Object { $_.Name -like "$escaped*" -or $_.Name -like "*$escaped*" }
-    }
+    if ($null -eq $cacheEntry -or ($now - $cacheEntry.CreatedAt) -gt $script:EasyExplorerState.DirectoryCacheTtl) {
+        $items = [System.Collections.Generic.List[string]]::new()
 
-    $escapedQuery = [WildcardPattern]::Escape($Query)
-
-    $items |
-        Sort-Object @{ Expression = { if ($_.Name -like "$escapedQuery*") { 0 } else { 1 } } }, Name |
-        ForEach-Object {
-            [pscustomobject]@{
-                Name     = $_.Name
-                FullName = $_.FullName
-                Source   = 'filesystem'
+        try {
+            foreach ($path in [System.IO.Directory]::EnumerateDirectories($BasePath)) {
+                $items.Add($path)
             }
         }
+        catch {
+            return
+        }
+
+        $cacheEntry = [pscustomobject]@{
+            CreatedAt = $now
+            Items     = $items.ToArray()
+        }
+        $cache[$BasePath] = $cacheEntry
+    }
+
+    $items = $cacheEntry.Items
+    $prefixMatch = [System.Collections.Generic.List[string]]::new()
+    $containsMatch = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($path in $items) {
+        $name = [System.IO.Path]::GetFileName($path)
+
+        if ([string]::IsNullOrWhiteSpace($Query) -or $name.StartsWith($Query, [StringComparison]::CurrentCultureIgnoreCase)) {
+            $prefixMatch.Add($path)
+        }
+        elseif ($name.IndexOf($Query, [StringComparison]::CurrentCultureIgnoreCase) -ge 0) {
+            $containsMatch.Add($path)
+        }
+    }
+
+    $prefixMatch.Sort([StringComparer]::CurrentCultureIgnoreCase)
+    $containsMatch.Sort([StringComparer]::CurrentCultureIgnoreCase)
+    $emitted = 0
+
+    foreach ($path in $prefixMatch) {
+        [pscustomobject]@{
+            Name     = [System.IO.Path]::GetFileName($path)
+            FullName = $path
+            Source   = 'filesystem'
+        }
+
+        $emitted++
+        if ($emitted -ge $script:EasyExplorerState.MaxCandidate) {
+            return
+        }
+    }
+
+    foreach ($path in $containsMatch) {
+        [pscustomobject]@{
+            Name     = [System.IO.Path]::GetFileName($path)
+            FullName = $path
+            Source   = 'filesystem'
+        }
+
+        $emitted++
+        if ($emitted -ge $script:EasyExplorerState.MaxCandidate) {
+            return
+        }
+    }
 }
 
 function Resolve-EasyExplorerZoxidePath {
@@ -547,7 +600,9 @@ function Clear-EasyExplorerMenu {
         [Console]::Write((' ' * $width))
     }
 
-    [Console]::SetCursorPosition($Left, $Top - 1)
+    $safeLeft = [Math]::Min([Math]::Max(0, $Left), [Math]::Max(0, [Console]::BufferWidth - 1))
+    $safeTop = [Math]::Min([Math]::Max(0, $Top - 1), [Math]::Max(0, [Console]::BufferHeight - 1))
+    [Console]::SetCursorPosition($safeLeft, $safeTop)
 }
 
 function Show-EasyExplorerMenu {
@@ -601,7 +656,9 @@ function Show-EasyExplorerMenu {
         }
     }
 
-    [Console]::SetCursorPosition($AnchorLeft, $AnchorTop)
+    $safeLeft = [Math]::Min([Math]::Max(0, $AnchorLeft), [Math]::Max(0, [Console]::BufferWidth - 1))
+    $safeTop = [Math]::Min([Math]::Max(0, $AnchorTop), [Math]::Max(0, [Console]::BufferHeight - 1))
+    [Console]::SetCursorPosition($safeLeft, $safeTop)
 }
 
 function Start-EasyExplorerMenu {
@@ -826,6 +883,8 @@ function Start-EasyExplorerMenu {
         }
     }
     catch {
+        $script:EasyExplorerState.LastError = $_
+
         try {
             if ($height -gt 0) {
                 Clear-EasyExplorerMenu -Left $anchorLeft -Top ($anchorTop + 1) -Height $height
@@ -834,7 +893,7 @@ function Start-EasyExplorerMenu {
         catch {
         }
 
-        throw
+        [Microsoft.PowerShell.PSConsoleReadLine]::Ding()
     }
 }
 
@@ -864,6 +923,10 @@ function Invoke-EasyExplorerCompletion {
 
 function Invoke-EasyExplorer {
     Start-EasyExplorerMenu
+}
+
+function Get-EasyExplorerLastError {
+    $script:EasyExplorerState.LastError
 }
 
 function Enable-EasyExplorer {
@@ -910,9 +973,21 @@ function Enable-EasyExplorer {
         $script:EasyExplorerState.CompletionRegistered = $true
     }
 
+    $module = $ExecutionContext.SessionState.Module
+
     Set-PSReadLineKeyHandler -Chord $Chord -BriefDescription 'EasyExplorer' -LongDescription 'Open live EasyExplorer directory menu' -ScriptBlock {
-        Invoke-EasyExplorer
-    }
+        try {
+            & $module { Invoke-EasyExplorer }
+        }
+        catch {
+            & $module {
+                param($ErrorRecord)
+                $script:EasyExplorerState.LastError = $ErrorRecord
+            } $_
+
+            [Microsoft.PowerShell.PSConsoleReadLine]::Ding()
+        }
+    }.GetNewClosure()
 }
 
 function Disable-EasyExplorer {
@@ -931,4 +1006,4 @@ function Disable-EasyExplorer {
     }
 }
 
-Export-ModuleMember -Function Enable-EasyExplorer, Disable-EasyExplorer, Invoke-EasyExplorer, Get-EasyExplorerCandidate
+Export-ModuleMember -Function Enable-EasyExplorer, Disable-EasyExplorer, Invoke-EasyExplorer, Get-EasyExplorerCandidate, Get-EasyExplorerLastError
