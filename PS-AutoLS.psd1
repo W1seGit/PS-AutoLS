@@ -1,10 +1,10 @@
 @{
-    RootModule        = 'EasyExplorer.psm1'
+    RootModule        = 'PS-AutoLS.psm1'
     ModuleVersion     = '0.1.0'
     GUID              = '8f6f7a40-2bb1-4c76-908e-79f0389a1a3a'
-    Author            = 'EasyExplorer'
+    Author            = 'PS-AutoLS'
     CompanyName       = 'Unknown'
-    Copyright         = '(c) 2026 EasyExplorer. All rights reserved.'
+    Copyright         = '(c) 2026 PS-AutoLS. All rights reserved.'
     Description       = 'A lightweight PSReadLine directory picker for fast PowerShell navigation.'
     PowerShellVersion = '5.1'
     FunctionsToExport = @(
